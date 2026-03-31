@@ -307,6 +307,9 @@ class VideoWorkQueue:
         # Track which proxies have been tried for each video (per-video, not global)
         self.video_proxy_attempts = {v['id']: set() for v in videos}
 
+        # Track whether direct connection has been tried for each video
+        self.video_direct_tried = {v['id']: False for v in videos}
+
         # Track "no transcript" votes (need 2 confirmations)
         self.no_transcript_votes = {v['id']: 0 for v in videos}
 
@@ -343,6 +346,16 @@ class VideoWorkQueue:
         with self.lock:
             all_proxies = set(self.proxy_pool.proxies)  # All available proxies
 
+            # Strategy 0: Try direct connection first for pending videos
+            for video in self.video_list:
+                vid = video['id']
+                if self.video_states[vid] == 'pending' and not self.video_direct_tried[vid]:
+                    self.video_direct_tried[vid] = True
+                    self.video_states[vid] = 'in_progress'
+                    self.active_workers[vid] += 1
+                    self.total_proxy_attempts += 1
+                    return (video, None)
+
             # Strategy 1: Find a pending video
             for video in self.video_list:
                 vid = video['id']
@@ -356,6 +369,15 @@ class VideoWorkQueue:
                         self.active_workers[vid] += 1
                         self.total_proxy_attempts += 1
                         return (video, proxy)
+
+            # Strategy 1.5: Try direct connection for in_progress videos that haven't tried it
+            for video in self.video_list:
+                vid = video['id']
+                if self.video_states[vid] == 'in_progress' and not self.video_direct_tried[vid]:
+                    self.video_direct_tried[vid] = True
+                    self.active_workers[vid] += 1
+                    self.total_proxy_attempts += 1
+                    return (video, None)
 
             # Strategy 2: Join an in_progress video with a different proxy
             # Prefer videos with fewer active workers AND fewer attempted proxies
@@ -458,6 +480,7 @@ class VideoWorkQueue:
             # Clear per-video proxy attempts so new proxies can be tried
             for vid in self.video_proxy_attempts:
                 self.video_proxy_attempts[vid].clear()
+                self.video_direct_tried[vid] = False
             if self.status_callback:
                 self.status_callback(f"Loaded {count} fresh proxies")
             print(f"*** Loaded {count} fresh proxies, cleared per-video attempt history ***")
@@ -1337,6 +1360,12 @@ def download_transcripts_parallel(videos: list[dict], source_name: str, source_t
     next_slot_id = [0]  # Use list to allow modification in nested function
     stop_flag = threading.Event()
 
+    # Limit concurrent direct (no-proxy) connections to avoid IP rate-limiting
+    MAX_DIRECT_CONCURRENT = 3
+    direct_semaphore = threading.Semaphore(MAX_DIRECT_CONCURRENT)
+    direct_backoff_lock = threading.Lock()
+    direct_backoff_until = [0.0]  # shared timestamp: pause direct requests until this time
+
     def worker_thread():
         """Worker that continuously processes videos until queue is empty."""
         # Assign display slot for this worker
@@ -1362,7 +1391,7 @@ def download_transcripts_parallel(videos: list[dict], source_name: str, source_t
                 continue
 
             title_short = video['title'][:35] + "..." if len(video['title']) > 35 else video['title']
-            proxy_ip = proxy.split(':')[0]
+            proxy_ip = proxy.split(':')[0] if proxy else "Direct"
 
             # Create status callback
             def update_status(msg):
@@ -1370,11 +1399,35 @@ def download_transcripts_parallel(videos: list[dict], source_name: str, source_t
 
             update_status(f"Trying {proxy_ip}...")
 
-            # Small random delay to spread out requests
-            time.sleep(random.uniform(0.5, 1.5))
+            # Rate-limiting for direct connections
+            is_direct = proxy is None
+            if is_direct:
+                # Respect global backoff if YouTube pushed back
+                now = time.time()
+                with direct_backoff_lock:
+                    wait_until = direct_backoff_until[0]
+                if now < wait_until:
+                    sleep_for = wait_until - now
+                    update_status(f"Rate-limit cooldown ({sleep_for:.0f}s)...")
+                    time.sleep(sleep_for)
 
-            # Try to download with this specific proxy
-            result = download_single_video_with_proxy(video, proxy, status_callback=update_status)
+                direct_semaphore.acquire()
+                time.sleep(random.uniform(3.0, 6.0))
+            else:
+                time.sleep(random.uniform(0.5, 1.5))
+
+            try:
+                # Try to download with this specific proxy (or direct if proxy is None)
+                result = download_single_video_with_proxy(video, proxy, status_callback=update_status)
+            finally:
+                if is_direct:
+                    direct_semaphore.release()
+
+            # If direct connection got blocked, trigger backoff for all direct threads
+            if is_direct and result.get('error_detail') and ('IpBlocked' in str(result.get('error_detail', '')) or '429' in str(result.get('error_detail', '')) or 'RequestBlocked' in str(result.get('error_detail', ''))):
+                with direct_backoff_lock:
+                    direct_backoff_until[0] = time.time() + 60  # pause direct for 60s
+                update_status("IP rate-limited! Backing off 60s...")
 
             # Check again if another thread completed while we were working
             if work_queue.is_video_done(video_id):

@@ -1,0 +1,32 @@
+# Virtual environment
+venv/
+
+# Downloaded content
+subtitles/
+logs/
+proxies.txt
+
+# Progress/temp files
+.safe_progress.json
+.progress.json
+_dl2.py
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.vscode/
+.idea/
+.cursor/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Windscribe logs
+windscribe-log.txt
+
+# Selenium/Chrome
+chromedriver*

@@ -1,4 +1,6 @@
 @echo off
+chcp 65001 >nul 2>&1
+set PYTHONIOENCODING=utf-8
 echo ================================================
 echo Starting YT Bulk Subtitles Downloader
 echo ================================================
